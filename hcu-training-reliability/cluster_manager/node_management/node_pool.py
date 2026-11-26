@@ -8,6 +8,9 @@ import sys
 from collections import defaultdict
 from cluster_manager.config.global_config import logger
 from cluster_manager.node_management.hostfile_handler import HostfileHandler
+from cluster_manager.node_management._supernode_state import (
+    GroupPlacement, read_placements, write_placements,
+)
 from cluster_manager.utils.file_utils import read_hostfile, write_ordered_hostfile
 from cluster_manager.utils.string_utils import compress_nodes
 from cluster_manager.node_management.node_blacklist_manager import BlacklistManager, BlacklistConfig, AllocationResult
@@ -82,7 +85,11 @@ class NodePool:
             self._probe_nodes = []
             self._candidate_layout = None
             self._confirmed_slots_path = self._node_pool_path / "confirmed_slots.txt"
+            self._placement_path = self._node_pool_path / "supernode_layout.json"
+            self._confirmed_layout = None
+            self._pending_split_alerts = {}
             self._confirmed_dirty = False
+            self._placements_loaded = False
             self.additional_nodes_filepath: Path = self._node_pool_path / "additional_nodes.txt"
             # ------------------------------ 3. 创建所有节点文件 ------------------------------
             self._create_node_files()
@@ -106,7 +113,6 @@ class NodePool:
             self._check_and_sync_total_nodes()
             if topology is not None:
                 topology.validate_hosts(self._total_nodes)
-                self._confirmed_nodes, self._confirmed_slots = self._read_layout(self._confirmed_slots_path)
             logger.info(f"total_nodes:{compress_nodes(self._total_nodes)} num:{len(self._total_nodes)}")
             logger.info(f"run_nodes:{compress_nodes(self._running_nodes)} num:{len(self._running_nodes)}")
             logger.info(f"backup_nodes:{compress_nodes(self._backup_nodes)} num:{len(self._backup_nodes)}")
@@ -281,67 +287,114 @@ class NodePool:
         if self.supernode_topology is None:
             return
         with self._lock:
-            write_ordered_hostfile(self._confirmed_slots_path, [])
-            self._confirmed_nodes, self._confirmed_slots = [], None
+            self._save_placements(None, None, {})
+            self._confirmed_layout = self._candidate_layout = None
+            self._pending_split_alerts = {}
             self._confirmed_dirty = False
+            write_ordered_hostfile(self._confirmed_slots_path, [])
+
+    def _save_placements(self, confirmed, candidate, pending_alerts):
+        write_placements(self._placement_path, confirmed, candidate, pending_alerts)
+        self._legacy_placement = False
+        self._placements_loaded = True
+
+    def _load_placements(self):
+        # INIT clears the old job before this point, so its topology need not
+        # match the one configured for the new job.
+        if self._placements_loaded:
+            return
+        self._legacy_placement = not self._placement_path.exists()
+        if self._legacy_placement:
+            hosts, slots = self._read_layout(self._confirmed_slots_path)
+            if hosts:
+                # Pre-upgrade recovery never shared a Pod or split a group. This is
+                # the only format in which physical membership identifies the groups.
+                groups = self.supernode_topology.initial_groups(hosts, slots, legacy=True)
+                self._confirmed_layout = GroupPlacement(hosts, slots, groups)
+        else:
+            (self._confirmed_layout, self._candidate_layout,
+             self._pending_split_alerts) = read_placements(self._placement_path, self.supernode_topology)
+        self._placements_loaded = True
 
     def _flush_confirmed_layout(self):
         if self._confirmed_dirty:
             try:
-                write_ordered_hostfile(self._confirmed_slots_path, self._confirmed_nodes, self._confirmed_slots)
+                confirmed = self._confirmed_layout
+                self._save_placements(confirmed, self._candidate_layout, self._pending_split_alerts)
+                write_ordered_hostfile(self._confirmed_slots_path, confirmed.hosts, confirmed.slots)
             except OSError:
                 logger.exception("Cannot persist the launched Pod layout; keeping it in memory for retry")
             else:
                 self._confirmed_dirty = False
 
-    def _remember_confirmed_layout(self, hosts, slots):
-        self._confirmed_nodes, self._confirmed_slots = hosts.copy(), slots
-        self._confirmed_dirty = True
+    def _remember_confirmed_layout(self, layout):
+        topology = self.supernode_topology
+        topology.validate_groups(layout.hosts, layout.slots, layout.groups)
+        if layout != self._confirmed_layout or self._legacy_placement:
+            previous = self._confirmed_layout
+            old_splits = previous.split_groups(topology) if previous else {}
+            self._pending_split_alerts = {
+                group: pods for group, pods in layout.split_groups(topology).items()
+                if old_splits.get(group) != pods or self._pending_split_alerts.get(group) == pods
+            }
+            self._confirmed_layout = layout
+            self._confirmed_dirty = True
         self._flush_confirmed_layout()
+        return self._pending_split_alerts.copy()
+
+    def acknowledge_split_warning(self, reported):
+        """Retire warnings after reporting, without acknowledging a newer placement."""
+        with self._lock:
+            pending = {group: pods for group, pods in self._pending_split_alerts.items()
+                       if reported.get(group) != pods}
+            if pending != self._pending_split_alerts:
+                self._pending_split_alerts = pending
+                self._confirmed_dirty = True
+                self._flush_confirmed_layout()
 
     def restore_legacy_layout(self, slots):
-        """Recover the published order only when the controller has found a live job."""
+        """Reconcile the published rank order only when the controller found a live job."""
         if self.supernode_topology is None:
-            return
+            return {}
         with self._lock:
-            has_candidate = self._candidate_slots_path.exists()
-            try:
-                hosts, width = self._read_layout(self.slots_filepath)
-                if has_candidate:
-                    if (hosts, width) != self._read_layout(self._candidate_slots_path):
-                        return
-                elif self._confirmed_slots_path.exists():
-                    return
-            except (ValueError, OSError) as error:
-                logger.warning("Cannot verify the launched slotfile order: %s", error)
-                return
+            self._load_placements()
+            hosts, width = self._read_layout(self.slots_filepath)
             if not hosts or set(hosts) != set(self._running_nodes):
-                return
-            # Even older jobs that cannot be resumed with this topology still
-            # need the actual launched rank order for current fault reporting.
+                return self._pending_split_alerts.copy()
+            if width != slots:
+                raise ValueError(f"Launched slotfile width {width} differs from configured slots {slots}")
             if self._running_nodes != hosts:
                 self._running_nodes = hosts.copy()
                 write_ordered_hostfile(self.running_nodes_filepath, hosts)
-            if width != slots:
-                logger.warning("Launched slotfile width %s differs from configured slots %s", width, slots)
-                return
-            try:
-                self.supernode_topology.validate_layout(hosts, slots, initial=not has_candidate)
-            except ValueError as error:
-                logger.warning("Launched placement cannot serve as a Pod recovery layout: %s", error)
-                return
-            if (hosts, slots) != (self._confirmed_nodes, self._confirmed_slots):
-                self._remember_confirmed_layout(hosts, slots)
+
+            for saved in (self._confirmed_layout, self._candidate_layout):
+                if saved and (saved.hosts, saved.slots) == (hosts, slots):
+                    return self._remember_confirmed_layout(saved)
+
+            if not self._legacy_placement:
+                raise ValueError("Launched slotfile matches neither confirmed nor candidate supernode placement")
+            if self._candidate_slots_path.exists():
+                if self._read_layout(self._candidate_slots_path) != (hosts, slots):
+                    raise ValueError("Cannot identify the launched legacy supernode placement")
+                previous = self._confirmed_layout
+                if previous and len(previous.hosts) == len(hosts) and previous.slots == slots:
+                    groups = previous.groups
+                else:
+                    groups = self.supernode_topology.initial_groups(hosts, slots, legacy=True)
+            else:
+                groups = self.supernode_topology.initial_groups(hosts, slots)
+            return self._remember_confirmed_layout(GroupPlacement(hosts, slots, groups))
 
     def confirm_running_layout(self, slots):
         """Checkpoint the candidate actually launched, even if a concurrent fault released it."""
         if self.supernode_topology is None:
-            return
+            return {}
         with self._lock:
-            hosts, width = self._candidate_layout or self._read_layout(self._candidate_slots_path)
-            if not hosts or width != slots:
+            self._load_placements()
+            candidate = self._candidate_layout
+            if not candidate or candidate.slots != slots:
                 raise ValueError("Cannot confirm a missing candidate or a different slot width")
-            self._remember_confirmed_layout(hosts, slots)
+            return self._remember_confirmed_layout(candidate)
         
     def _deduplicate_and_sort(self, nodes: List[str]) -> List[str]:
         """
@@ -1094,31 +1147,40 @@ class NodePool:
 
     def _apply_supernode_resources(self, count, slots, targets=None):
         """Reserve a complete ordered candidate under the pool lock."""
+        self._load_placements()
         self._flush_confirmed_layout()
         healthy, degraded, _ = self._get_available_nodes_with_blacklist(self._normal_nodes)
-        recovering = self._confirmed_slots == slots and len(self._confirmed_nodes) == count
-        if targets is None:
-            baseline = self._confirmed_nodes if recovering else []
-        else:
-            baseline = targets
-            recovering = recovering and targets == self._confirmed_nodes
+        previous = self._confirmed_layout
+        if previous and (previous.slots != slots or len(previous.hosts) != count):
+            raise ValueError("Recovery requires the confirmed node count and slot width")
+        if previous and targets is not None:
+            self.supernode_topology.validate_hosts(targets)
+            width = self.supernode_topology.cards_per_host
+            if any(width(target) != width(original) for target, original in zip(targets, previous.hosts)):
+                raise ValueError("Requested recovery hosts change the confirmed physical card width")
+        baseline = targets if targets is not None else (previous.hosts if previous else [])
         layout = self.supernode_topology.plan(
-            count, slots, baseline, healthy, degraded, initial=not recovering
+            count, slots, baseline, healthy, degraded,
+            initial=previous is None, groups=previous.groups if previous else None,
         )
         if layout is None:
             return None, None
 
         # Initial capacity includes this job's local spares. Recovery can
         # consume those spares and only has to qualify the resulting ranks.
-        probe_hosts = layout if recovering else self.supernode_topology.pod_hosts_for(layout)
+        groups = previous.groups if previous else self.supernode_topology.initial_groups(layout, slots)
+        self.supernode_topology.validate_groups(layout, slots, groups)
+        candidate = GroupPlacement(layout.copy(), slots, groups)
+        probe_hosts = layout if previous else self.supernode_topology.pod_hosts_for(layout)
         write_ordered_hostfile(self._probe_nodes_path, probe_hosts)
         write_ordered_hostfile(self._candidate_slots_path, layout, slots)
+        self._save_placements(previous, candidate, self._pending_split_alerts)
+        self._candidate_layout = candidate
         self._running_nodes = layout
         self._sync_backup_nodes()
         self._validate_and_fix_constraints()
         self._persist_all_nodes()
         self._probe_nodes = probe_hosts
-        self._candidate_layout = layout.copy(), slots
         return layout[0], self._candidate_slots_path
 
     def apply_node_num_resources(self, nodes_num, slots):

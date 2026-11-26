@@ -1003,9 +1003,11 @@ class NodePoolProxy:
                         candidate = None
                         continue
                     allowed = set(allocated)
-                    total = pool.total_nodes
-                    if not allowed.issuperset(total):
-                        self._reset_slurm_pool([node for node in total if node in allowed])
+                    if allowed != set(pool.total_nodes):
+                        # A newly allocated Pod can make an all-intact placement possible.
+                        self._reset_slurm_pool(allocated)
+                        if not self._slurm_mgr.update_hostfile(allocated):
+                            raise RuntimeError("Cannot publish the updated Slurm allocation hostfile")
                         candidate = None
 
                 running = list(pool.running_nodes)
@@ -1049,7 +1051,10 @@ class NodePoolProxy:
                     probe_nodes, probe_file = candidate, pool.running_nodes_filepath
                 passed, failed, probe_ok = self.detector.run_nhc(probe_file)
                 if not probe_ok or not _complete_probe(probe_nodes, passed, failed):
-                    logger.warning("[Proxy] Incomplete NHC response; will probe the same layout again.")
+                    logger.warning("[Proxy] Incomplete NHC response; will retry before launch.")
+                    if topology_enabled:
+                        # Eligible capacity can change while waiting for the next probe.
+                        candidate = None
                     continue
                 if failed:
                     changed, cleared, _, _ = pool.add_abnormal_nodes(failed)
@@ -1078,11 +1083,12 @@ class NodePoolProxy:
     def restore_legacy_layout(self, slots):
         """Align an older NHC snapshot with the slot order of the live training job."""
         with self._lock:
-            self._node_pool.restore_legacy_layout(slots)
+            splits = self._node_pool.restore_legacy_layout(slots)
             running = list(self._node_pool.running_nodes)
             if self.current_snapshot and running and set(self.current_snapshot.running_nodes) == set(running):
                 self.current_snapshot.running_nodes = running
                 self._persist_current_snapshot()
+            return splits
 
     def confirm_running_layout(self, slots):
         """Record the recovery baseline only after the launcher accepts the layout."""

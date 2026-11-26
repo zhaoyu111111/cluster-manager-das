@@ -1,15 +1,16 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Physical supernode inventory and placement of complete node groups."""
+"""Physical supernode inventory and placement of persistent communication groups."""
 
 import json
 import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from heapq import heappop, heappush
 from pathlib import Path
 from string import Formatter
+
+from .supernode_placement import allocate_pods, assign_hosts
 
 
 logger = logging.getLogger(__name__)
@@ -125,21 +126,52 @@ class SupernodeTopology:
         names = dict.fromkeys(self._owner[host] for host in layout)
         return [host for name in names for host in self._pods[name].hosts]
 
-    def validate_layout(self, hosts, slots, *, initial=False):
-        """Return rank positions by Pod. Migrated groups may be smaller than the target quota."""
+    def pod_name(self, host):
+        """Return a compute host's configured physical Pod."""
+        return self._owner[host]
+
+    def cards_per_host(self, host):
+        return self._pods[self._owner[host]].cards_per_node
+
+    def initial_groups(self, hosts, slots, *, legacy=False):
+        """Infer membership only for initial layouts or the old one-group-per-Pod format."""
         self.validate_hosts(hosts)
-        if len(hosts) != len(set(hosts)):
-            raise ValueError("Previous supernode layout contains duplicate hosts")
         positions = defaultdict(list)
         for index, host in enumerate(hosts):
             positions[self._owner[host]].append(index)
+        self.validate_groups(hosts, slots, positions)
         for name, indices in positions.items():
             pod = self._pods[name]
             size = len(indices)
-            if size > pod.active or (initial and size != pod.active) or slots > pod.cards_per_node:
+            if not legacy and size != pod.active:
                 raise ValueError(f"Previous layout incompatible with {name}: "
                                  f"{size} positions, configured {pod.active} x {pod.cards_per_node}")
-        return positions
+        return dict(positions)
+
+    def validate_layout(self, hosts, slots, *, initial=False):
+        return self.initial_groups(hosts, slots, legacy=not initial)
+
+    def validate_groups(self, hosts, slots, groups):
+        """Validate a complete logical rank partition independent of physical placement."""
+        self.validate_hosts(hosts)
+        if type(slots) is not int or slots <= 0 or len(hosts) != len(set(hosts)):
+            raise ValueError("Supernode layout contains invalid slots or duplicate hosts")
+        if not isinstance(groups, dict):
+            raise ValueError("Communication groups must map group IDs to rank positions")
+        seen = set()
+        for group, ranks in groups.items():
+            if not isinstance(group, str) or not group or not isinstance(ranks, (list, tuple)) or not ranks:
+                raise ValueError("Invalid communication group ID or empty rank list")
+            if any(type(i) is not int or not 0 <= i < len(hosts) for i in ranks):
+                raise ValueError(f"Invalid rank in communication group {group!r}")
+            if list(ranks) != sorted(set(ranks)) or seen.intersection(ranks):
+                raise ValueError(f"Duplicate or unordered ranks in communication group {group!r}")
+            widths = {self.cards_per_host(hosts[i]) for i in ranks}
+            if len(widths) != 1 or slots > next(iter(widths)):
+                raise ValueError(f"Incompatible card widths in communication group {group!r}")
+            seen.update(ranks)
+        if len(seen) != len(hosts):
+            raise ValueError("Communication groups must cover every rank exactly once")
 
     @staticmethod
     def _choose_initial_pods(pods, count):
@@ -166,8 +198,8 @@ class SupernodeTopology:
                 return selected[::-1]
         return None
 
-    def plan(self, count, slots, previous, healthy, degraded, *, initial=False):
-        """Plan without mutation. initial=True reserves all standbys for a requested host list."""
+    def plan(self, count, slots, previous, healthy, degraded, *, initial=False, groups=None):
+        """Plan without mutation. A confirmed layout retains its logical rank groups."""
         if count <= 0 or slots <= 0:
             raise ValueError("Node count and slots must be positive")
         healthy = set(healthy)
@@ -176,22 +208,38 @@ class SupernodeTopology:
         self.validate_hosts(healthy | degraded)
         if previous and len(previous) != count:
             raise ValueError("Previous supernode layout must contain every position")
-        positions = self.validate_layout(previous, slots, initial=initial)
+        if previous and not initial:
+            if groups is None:
+                raise ValueError("Recovery requires the confirmed logical communication groups")
+            self.validate_groups(previous, slots, groups)
+            candidates = self._candidates(slots, healthy, healthy | degraded)
+            groups_by_width = defaultdict(dict)
+            for group, indices in groups.items():
+                width = self.cards_per_host(previous[indices[0]])
+                groups_by_width[width][group] = indices
+            shares = {}
+            for width, members in groups_by_width.items():
+                compatible = {pod: hosts for pod, hosts in candidates.items()
+                              if self._pods[pod].cards_per_node == width}
+                placement = allocate_pods(members, previous, self._owner, compatible, healthy)
+                if placement is None:
+                    need = sum(len(ranks) for ranks in members.values())
+                    have = sum(len(hosts) for hosts in compatible.values())
+                    logger.warning("Supernode recovery needs %d compatible %d-card nodes; %d eligible",
+                                   need, width, have)
+                    return None
+                shares.update(placement)
+            return assign_hosts(groups, previous, self._owner, candidates, healthy, shares)
+
+        positions = self.initial_groups(previous, slots)
 
         tiers = [healthy]
         if degraded:
             tiers.append(healthy | degraded)
         for index, eligible in enumerate(tiers):
-            candidates = {}
-            for name, pod in self._pods.items():
-                if pod.cards_per_node < slots:
-                    continue
-                hosts = [host for host in pod.hosts if host in eligible]
-                required = len(pod.hosts) if initial or not previous else 1
-                if len(hosts) >= required:
-                    candidates[name] = sorted(hosts, key=lambda host: host not in healthy)
+            candidates = self._candidates(slots, healthy, eligible, full=True)
             if previous:
-                layout = self._recover(previous, positions, candidates, healthy, initial, index == len(tiers) - 1)
+                layout = self._initial_targets(previous, positions, candidates, healthy)
             else:
                 full = [self._pods[name] for name in candidates]
                 if index:
@@ -207,60 +255,32 @@ class SupernodeTopology:
                 return layout
         return None
 
-    def _recover(self, previous, positions, candidates, healthy, initial, report_shortage):
-        layout = list(previous)
-        moves = []
-        retained_pods = set()
-        for name, indices in positions.items():
-            if len(candidates.get(name, ())) < len(indices):
-                moves.append(name)
+    def _candidates(self, slots, healthy, eligible, *, full=False):
+        candidates = {}
+        for name, pod in self._pods.items():
+            if pod.cards_per_node < slots:
                 continue
-            retained_pods.add(name)
-            # Reserve all reusable original hosts before filling holes. Ties
-            # retain the configured numeric host order within each health tier.
-            originals = {previous[i] for i in indices}
-            ranked = sorted(candidates[name], key=lambda h: (h not in healthy, h not in originals))
-            selected = ranked[:len(indices)]
-            retained = originals.intersection(selected)
-            spares = iter(h for h in selected if h not in retained)
-            for i in indices:
-                if previous[i] not in retained:
-                    layout[i] = next(spares)
+            hosts = [host for host in pod.hosts if host in eligible]
+            if hosts and (not full or len(hosts) == len(pod.hosts)):
+                candidates[name] = sorted(hosts, key=lambda host: host not in healthy)
+        return candidates
 
-        if not moves:
-            return layout
-
-        # Match the largest groups first. Once a destination can fit this group,
-        # it can fit every smaller group with the same physical card width.
-        # Vacated Pods can receive a smaller group; retained Pods are reserved.
-        destinations = defaultdict(list)
-        for order, (name, hosts) in enumerate(candidates.items()):
-            if name in retained_pods:
-                continue
-            pod = self._pods[name]
-            capacity = min(pod.active, len(hosts))
-            healthy_count = sum(h in healthy for h in hosts[:capacity])
-            key = (pod.cards_per_node, pod.active if initial else None)
-            destinations[key].append((capacity, -healthy_count, order, name))
-        for pool in destinations.values():
-            pool.sort()
-
-        ready = defaultdict(list)
-        for name in sorted(moves, key=lambda n: len(positions[n]), reverse=True):
-            source = self._pods[name]
-            size = len(positions[name])
-            key = (source.cards_per_node, source.active if initial else None)
-            waiting = destinations[key]
-            compatible = ready[key]
-            while waiting and waiting[-1][0] >= size:
-                _, health_priority, order, target = waiting.pop()
-                heappush(compatible, (health_priority, order, target))
-            if not compatible:
-                if report_shortage:
-                    logger.warning("Cannot relocate %s: need one free compatible Pod with %d "
-                                   "eligible %d-card hosts", name, size, source.cards_per_node)
-                return None
-            _, _, destination = heappop(compatible)
-            for index, host in zip(positions[name], candidates[destination]):
-                layout[index] = host
-        return layout
+    def _initial_targets(self, previous, groups, candidates, healthy):
+        # Initial placement requires exactly one full initial quota and its
+        # standbys on each selected Pod, including replacement initial targets.
+        assignments = {name: {name: len(groups[name])} for name in groups if name in candidates}
+        free = defaultdict(list)
+        for name in candidates:
+            if name not in assignments:
+                pod = self._pods[name]
+                free[pod.cards_per_node, pod.active].append(name)
+        for choices in free.values():
+            choices.sort(key=lambda pod: -sum(host in healthy for host in candidates[pod]))
+        for name, indices in groups.items():
+            if name not in assignments:
+                source = self._pods[name]
+                choices = free[source.cards_per_node, len(indices)]
+                if not choices:
+                    return None
+                assignments[name] = {choices.pop(0): len(indices)}
+        return assign_hosts(groups, previous, self._owner, candidates, healthy, assignments)

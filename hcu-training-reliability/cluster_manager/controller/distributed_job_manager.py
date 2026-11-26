@@ -84,8 +84,11 @@ class DistributedJobManager:
                 raise ValueError(f"Supernode configuration contains {len(hosts)} hosts; --nodes_num requires {required}")
             write_ordered_hostfile(self.hostfile, hosts)
             logger.info("[Manager] Wrote %d configured compute hosts to %s", len(hosts), self.hostfile)
+        self._init_components()
         prepare_containers = getattr(self.launcher, "prepare_containers", None)
-        if callable(prepare_containers):
+        if callable(prepare_containers) and (self.topology is None or self.ctx.run_state == RunState.INIT):
+            # Reattaching to a supernode job must leave its running containers alone.
+            # Its allocation can also contain offline, quarantined hosts.
             code, failed_nodes = prepare_containers(
                 self.runtime_args.get("exec_path"), self.hostfile
             )
@@ -94,7 +97,6 @@ class DistributedJobManager:
                     f"Docker cluster preparation failed (err {code}), "
                     f"failed_nodes={failed_nodes}"
                 )
-        self._init_components()
         self._restore_state()
 
         while self.running:
@@ -116,7 +118,6 @@ class DistributedJobManager:
             restore_additional=self.topology is None and self.slurm_mgr is None,
         )
         node_pool_proxy = NodePoolProxy(node_pool, self.event_bus, slurm_mgr=self.slurm_mgr)
-        node_pool_proxy.start_monitor()
         self.ctx = RuntimeContext(self.runtime_args, node_pool_proxy)
         self.state_machine = JobStateMachine(self.ctx)
         self.log_monitor = LogMonitor(
@@ -155,8 +156,10 @@ class DistributedJobManager:
             if self.ctx.run_state == RunState.INIT:
                 self.ctx.node_pool_proxy.clear_confirmed_layout()
             elif self.ctx.run_state in (RunState.PENDING, RunState.RUNNING):
-                self.ctx.node_pool_proxy.restore_legacy_layout(self.runtime_args["slots_per_node"])
+                splits = self.ctx.node_pool_proxy.restore_legacy_layout(self.runtime_args["slots_per_node"])
+                self._report_split_groups(splits)
         self.state_machine.init_state()
+        self.ctx.node_pool_proxy.start_monitor()
         if self.ctx.run_state in (RunState.PENDING, RunState.RUNNING):
             self.log_monitor.start()
 
@@ -170,6 +173,26 @@ class DistributedJobManager:
         return self.state_machine.next_action()
 
     # ==================== 故障报告 ====================
+
+    def _report_split_groups(self, splits):
+        """Report changed cross-Pod placements after a successful launch or live reattachment."""
+        if not splits:
+            return
+        lines = [
+            f"[超节点拆组] 作业 {self.job_name} 已启动跨 Pod 通信组。",
+            "当前作业获配的合格节点无法让所有通信组都在单个 Pod 内运行，跨 Pod 通信将使用 IB。",
+        ]
+        for group, pod_positions in splits.items():
+            locations = "，".join(
+                f"{pod} {len(positions)} 台（节点位置 {','.join(map(str, positions))}）"
+                for pod, positions in pod_positions.items()
+            )
+            lines.append(f"通信组 {group}：{locations}")
+        lines.append("节点位置按训练 slotfile 的行顺序从 0 计数。")
+        message = "\n".join(lines)
+        logger.warning("%s", message)
+        if not self.notify.webhook_url or self.notify.send_feishu_alert(message):
+            self.ctx.node_pool_proxy.acknowledge_split_warning(splits)
 
     def report_fault(self):
         snapshot = self.ctx.node_pool_proxy.get_current_snapshot()
@@ -234,8 +257,8 @@ class DistributedJobManager:
                         if self.runtime_args.get("supernodes_config"):
                             raise RuntimeError(
                                 f"Cannot place {self.runtime_args['required_nodes_num']} nodes "
-                                f"at {self.runtime_args['slots_per_node']} slots each in complete "
-                                "Pod groups with the current allocation and node health."
+                                f"at {self.runtime_args['slots_per_node']} slots each with the "
+                                "current Pod allocation and node health."
                             )
                         raise RuntimeError(
                             "Bare-metal healthy nodes are fewer than required: "
@@ -285,7 +308,8 @@ class DistributedJobManager:
 
             if success:
                 if self.runtime_args.get("supernodes_config"):
-                    self.ctx.node_pool_proxy.confirm_running_layout(self.runtime_args["slots_per_node"])
+                    splits = self.ctx.node_pool_proxy.confirm_running_layout(self.runtime_args["slots_per_node"])
+                    self._report_split_groups(splits)
                 self.log_monitor.start()
                 return self.state_machine.on_train_success("start", node_list, error_info)
 

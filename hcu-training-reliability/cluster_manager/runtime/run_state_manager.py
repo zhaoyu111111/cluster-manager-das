@@ -9,6 +9,7 @@ from datetime import datetime
 
 from cluster_manager.config.global_config import logger
 import cluster_manager.config.global_config as global_config
+from cluster_manager.utils.file_utils import atomic_text_file
 from cluster_manager.utils.string_utils import compress_nodes
 
 
@@ -216,7 +217,7 @@ class RunStateManager:
 
             data = self._make_json_serializable(runtime_args)
 
-            with open(self.train_config_path, "w") as f:
+            with atomic_text_file(self.train_config_path) as f:
                 json.dump(data, f, indent=2)
 
             logger.debug("RunState persisted")

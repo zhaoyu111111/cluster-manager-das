@@ -14,13 +14,13 @@ SPDX-License-Identifier: Apache-2.0
 使用前必须满足以下条件：
 
 - 训练启动脚本能够从最近一次有效 checkpoint 恢复。
-- hostfile 中除运行节点外还包含足够的备用节点。
+- 普通节点池通过 hostfile 提供运行和备用节点。超节点模式通过 `--supernodes` 指定物理拓扑，备用容量来自作业获配的 Pod。
 - 目标节点为任务独占；当前停止实现会按 `python` 关键字终止运行节点上的进程。
 - 裸机场景设置 `CLUSTER_SCHEDULE=NONE`；Slurm 场景设置 `CLUSTER_SCHEDULE=SLURM` 并提供有效的 Job ID、Job Name 和 sbatch 脚本。
 
 ## 正常启动流程
 
-1. 入口校验节点数、slots、训练脚本和 hostfile。
+1. 入口校验节点数、slots、训练脚本以及所选的 hostfile 或超节点配置。
 2. Slurm 场景额外校验作业、作业名、申请节点和 sbatch 脚本。
 3. 在 `${WORK_DIR}/workspace` 初始化节点池和运行状态。
 4. 从可用节点中申请本轮运行节点，生成 slots hostfile。
@@ -61,6 +61,7 @@ RUNNING
 | `.node_pool/abnormal_nodes.txt` | 已判定异常的节点 |
 | `.node_pool/normal_nodes.txt` | 当前非异常节点 |
 | `.node_pool/slots_nodes.txt` | 传给训练脚本的 slots hostfile |
+| `.node_pool/supernode_layout.json` | 超节点模式的通信组状态。保存候选布置和最近一次启动确认的布置，其中包含组编号、各组占据的节点位置、有序主机名单和每节点 slots |
 | `current_snapshot.json.tmp` | 尚未结束的一轮训练快照 |
 | `node_snapshots.json` | 已结束训练轮次的追加式快照 |
 | `node_status.json` | NHC 节点状态 |
@@ -74,6 +75,8 @@ RUNNING
 2. 保留原 `${WORK_DIR}/workspace`，并使用与原任务一致的训练拓扑配置启动。
 3. 控制器读取 `running_state.json`、节点池和未完成快照。
 4. 如果磁盘状态为 `PENDING` 或 `RUNNING`，控制器恢复日志和节点监控；其他未完成状态会进入恢复流程。
+
+例如，p5 的组已借用 p6 的 1 台节点时，重启后这台节点的训练位置仍属于 p5 的原组。下一次恢复会重新尝试把各组完整放入单个 Pod。升级前的作业若只有旧版已确认的 slots 名单，可以按旧版每个物理 Pod 至多承载一个完整组的规则恢复组边界。已整组外迁的旧作业以升级时可识别的 Pod 作为该组的标识。
 
 如果更换了 TP、PP、CP、EP、节点数等持久配置，不应直接复用原 workspace。先备份旧目录，再使用新的 `WORK_DIR` 启动新任务。
 
